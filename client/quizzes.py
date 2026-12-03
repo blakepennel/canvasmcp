@@ -4,6 +4,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import parse_qsl, urljoin, urlsplit
 
 import requests
 from canvasapi import Canvas
@@ -19,9 +20,16 @@ _REVIEW_PATH = re.compile(r"^/courses/\d+/quizzes/\d+/history$")
 
 # New Quizzes run in their own app. A New Quiz's Canvas page hands that app a signed launch, which it trades for a
 # token that can read your attempts. Opening a New Quiz never starts an attempt (that's a POST to a .../take
-# endpoint, which nothing here calls), but when you have attempts left New Quizzes sets up an unstarted "pending"
-# one, exactly as opening the quiz in Canvas does. These are the only requests made:
-#   Canvas:      GET the assignment's launch page, then POST /api/v1/jwts for a short-lived launch token;
+# endpoint, which nothing here calls).
+#
+# The quiz is opened the way Canvas's "submission details" does: through the review link Canvas keeps on your
+# submission (/courses/:id/external_tools/retrieve?assignment_id=...), which redirects to the launch page for that
+# submitted attempt and opens New Quizzes on its results. That works after the quiz's "available until" date, when
+# Canvas no longer opens the quiz itself for students, and it doesn't set up a next attempt. Without a review link,
+# the quiz's own launch page is used, which (with attempts left) sets up an unstarted "pending" attempt, exactly as
+# opening the quiz in Canvas does. These are the only requests made:
+#   Canvas:      GET the review link (not following its redirect) and the launch page it names, or the launch page
+#                itself, then POST /api/v1/jwts for a short-lived launch token;
 #   New Quizzes: POST /api/native/launch, then GETs of the paths in _NEW_QUIZ_READS only.
 _LAUNCH_PATH = re.compile(r"^/courses/\d+/assignments/\d+/launch$")
 _QUIZ_LTI_HOST = re.compile(r"^https://[a-z0-9-]+\.quiz-lti-[a-z0-9-]+\.instructure\.com$")
@@ -227,21 +235,51 @@ class CanvasQuizzesMixin:
 
         return self._call_canvas(_load, f"get review page for quiz {quiz_id} attempt {attempt}")
 
-    def launch_new_quiz(self, *, course_id: str, assignment_id: str) -> NewQuizLaunch:
-        """Open a New Quiz the way its Canvas page does, for a token that can read your attempts.
+    def launch_new_quiz(self, *, course_id: str, assignment_id: str, review_url: str | None = None) -> NewQuizLaunch:
+        """Open a New Quiz for a token that can read your attempts, through your submission's review link if given.
 
         Never starts an attempt (see the note at the top of this module).
         """
         path = f"/courses/{course_id}/assignments/{assignment_id}/launch"
         if not _LAUNCH_PATH.fullmatch(path):
             raise CanvasAPIError(f"refusing to load {path}: not a New Quiz launch page")
+        root = urlsplit(self._root_url)
+        if review_url:
+            link = urlsplit(review_url)
+            query = dict(parse_qsl(link.query))
+            if (
+                (link.scheme, link.netloc) != (root.scheme, root.netloc)
+                or link.path != f"/courses/{course_id}/external_tools/retrieve"
+                or query.get("assignment_id") != assignment_id
+            ):
+                raise CanvasAPIError(f"refusing to follow a review link that isn't for assignment {assignment_id}")
+
+        def _launch_page(session: Any) -> str:
+            """The launch page to load: the one your submission's review link redirects to, else the quiz's own."""
+            if not review_url:
+                return path
+            response = session.get(review_url, headers={"Accept": "text/html"}, timeout=20, allow_redirects=False)
+            response.close()
+            target = urlsplit(urljoin(self._root_url + "/", response.headers.get("location") or ""))
+            if response.status_code in (301, 302, 303, 307) and (target.scheme, target.netloc, target.path) == (
+                root.scheme,
+                root.netloc,
+                path,
+            ):
+                return f"{target.path}?{target.query}" if target.query else target.path
+            return path  # Canvas didn't hand over a review launch; fall back to the quiz's own page
 
         def _load(canvas: Canvas) -> tuple[dict[str, Any], str, str]:
-            response = self._web_get(canvas, path, headers={"Accept": "text/html"}, allow_redirects=False)
+            session = getattr(canvas, "_Canvas__requester")._session
+            page = _launch_page(session)
+            response = session.get(
+                f"{self._root_url}{page}", headers={"Accept": "text/html"}, timeout=20, allow_redirects=False
+            )
             if response.status_code != 200:
                 response.close()
                 raise CanvasAPIError(
-                    f"New Quiz launch page returned HTTP {response.status_code}", status_code=response.status_code
+                    f"Canvas wouldn't open New Quiz {assignment_id} (HTTP {response.status_code} for its launch page)",
+                    status_code=response.status_code,
                 )
             launch = _env_value(response.text, "NEW_QUIZZES")
             account_id = _env_value(response.text, "ACCOUNT_ID")
@@ -253,7 +291,6 @@ class CanvasQuizzesMixin:
                 raise CanvasAPIError(f"the launch page for assignment {assignment_id} is for a different quiz")
             if not _QUIZ_LTI_HOST.fullmatch(str(params.get("backend_url") or "")):
                 raise CanvasAPIError("refusing to launch: the quiz isn't hosted on New Quizzes")
-            session = getattr(canvas, "_Canvas__requester")._session
             jwt = session.post(
                 f"{self._root_url}/api/v1/jwts",
                 params={
@@ -294,11 +331,14 @@ class CanvasQuizzesMixin:
             )
         body = response.json()
         entry = body.get("entry_path") or {}
-        if not body.get("access_token") or not str(entry.get("resourceId") or "").isdigit():
+        # A quiz's own page names the current attempt as resourceId ("taking"); a review launch names the submitted
+        # attempt as participantSessionId ("results").
+        session_id = str(entry.get("participantSessionId") or entry.get("resourceId") or "")
+        if not body.get("access_token") or not session_id.isdigit():
             raise CanvasAPIError("New Quizzes launch didn't return a session to read")
         return NewQuizLaunch(
             backend_url=backend,
             access_token=str(body["access_token"]),
-            participant_session_id=str(entry["resourceId"]),
+            participant_session_id=session_id,
             workflow=str(entry.get("workflow") or ""),
         )
