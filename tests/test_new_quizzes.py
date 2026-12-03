@@ -116,6 +116,79 @@ class TestLaunch:
 
 
 # -- client: reading results ---------------------------------------------------------------------------
+REVIEW = "https://canvas.example.test/courses/5/external_tools/retrieve?assignment_id=7&url=https%3A%2F%2Fx"
+REVIEW_LAUNCH = "/courses/5/assignments/7/launch?assignment_id=7&participant_session_id=31&quiz_session_id=431"
+
+
+class TestReviewLaunch:
+    """Opening a quiz through the review link Canvas keeps on your submission (works after the lock date)."""
+
+    def _launch(self, redirect, review_url=REVIEW, page=None):
+        client, requester, patch = _client_with_requester()
+        session = requester._session
+        session.get.side_effect = [redirect, page or _response(text=_launch_page())]
+        session.post.return_value = _response(body={"token": "jwt"})
+        native = _response(body={"access_token": "lti", "entry_path": {"workflow": "results", "participantSessionId": "31"}})
+        with patch, mock.patch("client.quizzes.requests.post", return_value=native):
+            result = client.launch_new_quiz(course_id="5", assignment_id="7", review_url=review_url)
+        return result, session
+
+    def test_follows_the_review_link_to_the_submitted_attempt(self):
+        from client.quizzes import NewQuizLaunch
+
+        result, session = self._launch(_response(status=302, headers={"location": REVIEW_LAUNCH}))
+        assert result == NewQuizLaunch(BACKEND, "lti", "31", "results")
+        review, page = session.get.call_args_list
+        assert review.args[0] == REVIEW and review.kwargs["allow_redirects"] is False
+        assert page.args[0] == "https://canvas.example.test" + REVIEW_LAUNCH and page.kwargs["allow_redirects"] is False
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "/courses/5/assignments/8/launch?participant_session_id=31",  # another assignment
+            "/courses/5/assignments/7/take",  # not a launch page
+            "https://evil.example.com/courses/5/assignments/7/launch",  # another host
+        ],
+    )
+    def test_a_review_redirect_anywhere_else_falls_back_to_the_quiz_page(self, location):
+        _, session = self._launch(_response(status=302, headers={"location": location}))
+        assert session.get.call_args_list[1].args[0] == "https://canvas.example.test/courses/5/assignments/7/launch"
+
+    def test_a_failing_review_link_falls_back_to_the_quiz_page(self):
+        _, session = self._launch(_response(status=404))
+        assert session.get.call_args_list[1].args[0] == "https://canvas.example.test/courses/5/assignments/7/launch"
+
+    @pytest.mark.parametrize(
+        "link",
+        [
+            "https://evil.example.com/courses/5/external_tools/retrieve?assignment_id=7",
+            "https://canvas.example.test/courses/6/external_tools/retrieve?assignment_id=7",
+            "https://canvas.example.test/courses/5/external_tools/retrieve?assignment_id=8",
+            "https://canvas.example.test/courses/5/assignments/7/take",
+            "http://canvas.example.test/courses/5/external_tools/retrieve?assignment_id=7",
+        ],
+    )
+    def test_review_links_for_anything_else_are_refused_before_any_request(self, link):
+        from auth import CanvasAPIError
+
+        client, requester, patch = _client_with_requester()
+        with patch, mock.patch("client.quizzes.requests.post") as post, pytest.raises(CanvasAPIError):
+            client.launch_new_quiz(course_id="5", assignment_id="7", review_url=link)
+        requester._session.get.assert_not_called()
+        post.assert_not_called()
+
+    def test_a_refused_launch_page_is_an_error_with_its_status(self):
+        from auth import CanvasAPIError
+
+        client, requester, patch = _client_with_requester()
+        requester._session.get.return_value = _response(status=401)
+        with patch, mock.patch("client.quizzes.requests.post") as post, pytest.raises(CanvasAPIError) as raised:
+            client.launch_new_quiz(course_id="5", assignment_id="7")
+        assert raised.value.status_code == 401 and "wouldn't open New Quiz 7" in str(raised.value)
+        requester._session.post.assert_not_called()
+        post.assert_not_called()
+
+
 class TestReader:
     def _reader(self, *responses):
         from client.quizzes import NewQuizLaunch, NewQuizReader
@@ -355,13 +428,41 @@ def new_quiz(mock_client, monkeypatch):
     return run
 
 
+BLANKS_ITEM = {
+    "position": 4,
+    "points_possible": 3.0,
+    "item": {
+        "id": "103",
+        "item_body": '<p>Paging: <span id="blank_b2"></span>, frames: <span id="blank_b1"></span>, '
+                     'fragmentation: <span id="blank_b3"></span></p>',
+        "interaction_type": {"slug": "rich-fill-blank"},
+        "interaction_data": {"blanks": [
+            {"id": "b1", "answer_type": "openEntry"},
+            {"id": "b2", "answer_type": "dropdown", "choices": [{"id": "t", "item_body": "True"}, {"id": "f", "item_body": "False"}]},
+            {"id": "b3", "answer_type": "dropdown", "choices": [{"id": "i", "item_body": "Internal"}, {"id": "e", "item_body": "External"}]},
+        ]},
+    },
+}
+BLANKS_RESULT = {
+    "item_id": "103",
+    "score": 2.0,
+    "points_possible": 3.0,
+    "scored_data": {"correct": False, "value": {
+        "b1": {"correct": True, "user_response": "4096", "correct_answer": "4096", "result_score": 1},
+        "b2": {"correct": True, "value": {"t": {"user_responded": True, "result_score": 1}}},
+        "b3": {"correct": False, "value": {"e": {"user_responded": True, "result_score": 0},
+                                           "i": {"user_responded": False, "result_score": 1}}},
+    }},
+}
+
+
 class TestGetNewQuizResults:
     def test_reads_the_latest_finished_attempt(self, new_quiz, mock_client):
         result, reader = new_quiz()
         mock_client.get_assignment.assert_called_once_with(
             course_id="5", assignment_id="7", include_submission=True, include_discussion_topic=False
         )
-        mock_client.launch_new_quiz.assert_called_once_with(course_id="5", assignment_id="7")
+        mock_client.launch_new_quiz.assert_called_once_with(course_id="5", assignment_id="7", review_url=None)
         assert result["attempts"] == [
             {"attempt": 1, "percentage": 50.0, "kept": False},
             {"attempt": 2, "percentage": 66.7, "kept": True},
@@ -384,6 +485,24 @@ class TestGetNewQuizResults:
         assert essay["your_answer"] == "<p>Because</p>" and essay["passage"] == "<p>Passage</p>"
         assert essay["grade_status"] == "graded" and essay["correct_answers"] is None
 
+    def test_maps_fill_in_the_blank_questions_blank_by_blank(self, new_quiz, monkeypatch):
+        monkeypatch.setattr(FakeReader, "session_items", lambda self, r, q: [BLANKS_ITEM])
+        monkeypatch.setattr(FakeReader, "item_results", lambda self, r, q, i: [BLANKS_RESULT])
+        question = new_quiz()[0]["questions"][0]
+        assert question["question"] == "<p>Paging: [blank 1], frames: [blank 2], fragmentation: [blank 3]</p>"
+        assert question["your_answer"] == {"blank 1": "True", "blank 2": "4096", "blank 3": "External"}
+        assert question["blank_results"] == {"blank 1": True, "blank 2": True, "blank 3": False}
+        assert question["correct_answers"] == {"blank 1": ["True"], "blank 2": ["4096"], "blank 3": ["Internal"]}
+        assert question["result"] is False and question["points"] == 2.0
+
+    def test_fill_in_the_blank_respects_hidden_correctness(self, new_quiz, monkeypatch):
+        monkeypatch.setattr(FakeReader, "session_items", lambda self, r, q: [BLANKS_ITEM])
+        monkeypatch.setattr(FakeReader, "item_results", lambda self, r, q, i: [BLANKS_RESULT])
+        flags = {"result_view_restricted": True, "display_items": True, "display_item_response": True}
+        question = new_quiz(visibility={**OPEN, "view_permissions": flags})[0]["questions"][0]
+        assert question["your_answer"]["blank 3"] == "External"
+        assert "blank_results" not in question and "correct_answers" not in question
+
     def test_reads_an_earlier_attempt(self, new_quiz):
         result, reader = new_quiz({"attempt": 1})
         assert result["attempt"] == 1
@@ -393,6 +512,34 @@ class TestGetNewQuizResults:
         result, reader = new_quiz({"attempt": 3})
         assert result["error"] == "invalid_argument"
         assert not any(call[0] == "quiz_session" for call in reader.calls)
+
+    def test_opens_through_the_submissions_review_link(self, new_quiz, mock_client):
+        submission = {**ASSIGNMENT["submission"], "submission_type": "basic_lti_launch", "url": REVIEW}
+        mock_client.get_assignment.return_value = {**ASSIGNMENT, "submission": submission}
+        new_quiz()
+        mock_client.launch_new_quiz.assert_called_once_with(course_id="5", assignment_id="7", review_url=REVIEW)
+
+    @pytest.mark.parametrize(("locked", "says_locked"), [(True, True), (False, False)])
+    def test_canvas_refusing_the_launch_is_not_reported_as_a_sign_in_problem(
+        self, new_quiz, mock_client, locked, says_locked
+    ):
+        from auth import CanvasAPIError
+
+        mock_client.get_assignment.return_value = {**ASSIGNMENT, "locked_for_user": locked, "lock_at": "2026-11-18T20:00:00Z"}
+        mock_client.launch_new_quiz.side_effect = CanvasAPIError("refused", status_code=401)
+        result, reader = new_quiz()
+        assert reader is None
+        assert result["reason"] == "canvas_refused_launch" and result["results_available"] is False
+        assert result["score"] == 2 and "not an expired session" in result["message"]
+        assert result["message"].endswith("Only the score Canvas reports is shown.")
+        assert ("locked since 2026-11-18T20:00:00Z" in result["message"]) is says_locked
+
+    def test_other_launch_errors_still_surface(self, new_quiz, mock_client):
+        from auth import CanvasAPIError
+
+        mock_client.launch_new_quiz.side_effect = CanvasAPIError("down", status_code=500)
+        with pytest.raises(CanvasAPIError):
+            new_quiz()
 
     def test_nothing_is_opened_until_canvas_shows_a_submitted_attempt(self, new_quiz, mock_client):
         for submission in ({}, {"attempt": 0, "workflow_state": "unsubmitted"}, {"attempt": 1, "workflow_state": "unsubmitted"}):
@@ -434,7 +581,8 @@ class TestGetNewQuizResults:
     def test_when_questions_are_hidden_only_the_score_is_shown(self, new_quiz):
         result, reader = new_quiz(visibility={**OPEN, "can_see_results_items": False})
         assert result["score"] == 2.0 and "questions" not in result
-        assert result["message"].startswith("New Quizzes doesn't show you this attempt's questions")
+        assert result["message"].startswith("The quiz's result settings hide this attempt's questions")
+        assert result["reason"] == "hidden_by_quiz_settings" and result["results_available"] is False
         assert not any(call[0] in ("session_items", "item_results") for call in reader.calls)
 
     def test_settings_the_instructor_turned_off_stay_off(self, new_quiz):

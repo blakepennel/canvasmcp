@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Any
@@ -482,6 +483,44 @@ def _feedback(result: dict[str, Any], picked: list[str]) -> list[str] | None:
     return [text for text in out if text] or None
 
 
+def _nq_blanks(
+    item: dict[str, Any], value: Any
+) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], list[str]] | None:
+    """A fill-in-the-blank question: its text with [blank N] markers, and per blank your answer, whether it was
+    right, and the correct answer. Blanks are dropdowns or word banks (a choice) or typed in (openEntry)."""
+    blanks = (item.get("interaction_data") or {}).get("blanks")
+    if not isinstance(blanks, list) or not isinstance(value, dict):
+        return None
+    body = str(item.get("item_body") or "")
+    by_id = {str(b.get("id")): b for b in blanks if isinstance(b, dict)}
+    order = [i for i in re.findall(r'id="blank_([^"]+)"', body) if i in by_id] or list(by_id)
+    yours: dict[str, Any] = {}
+    results: dict[str, Any] = {}
+    correct: dict[str, Any] = {}
+    picked: list[str] = []
+    for number, blank_id in enumerate(order, start=1):
+        label = f"blank {number}"
+        body = re.sub(rf'<span[^>]*id="blank_{re.escape(blank_id)}"[^>]*>\s*</span>', f"[{label}]", body)
+        scored = value.get(blank_id) if isinstance(value.get(blank_id), dict) else {}
+        results[label] = scored.get("correct")
+        if "user_response" in scored or "correct_answer" in scored:
+            yours[label] = scored.get("user_response")
+            correct[label] = [scored["correct_answer"]] if scored.get("correct_answer") not in (None, "") else None
+            continue
+        options = {
+            str(c.get("id")): truncate_html(c.get("item_body"), limit=500)
+            for c in by_id[blank_id].get("choices") or []
+            if isinstance(c, dict)
+        }
+        marks = scored.get("value") if isinstance(scored.get("value"), dict) else {}
+        chosen = [k for k, v in marks.items() if isinstance(v, dict) and v.get("user_responded")]
+        picked += chosen
+        yours[label] = options.get(chosen[0], chosen[0]) if chosen else None
+        right = [options.get(k, k) for k, v in marks.items() if isinstance(v, dict) and (v.get("result_score") or 0) > 0]
+        correct[label] = right or None
+    return body, yours, results, correct, picked
+
+
 def _nq_question(session_item: dict[str, Any], result: dict[str, Any], show: dict[str, bool]) -> dict[str, Any]:
     item = session_item.get("item") or {}
     slug = str((item.get("interaction_type") or {}).get("slug") or "")
@@ -491,7 +530,12 @@ def _nq_question(session_item: dict[str, Any], result: dict[str, Any], show: dic
     yours: Any = None
     correct_answers: Any = None
     picked: list[str] = []
-    if choices is not None and isinstance(value, dict) and all(isinstance(v, dict) for v in value.values()):
+    body = item.get("item_body")
+    blank_results: dict[str, Any] | None = None
+    blanks = _nq_blanks(item, value)
+    if blanks is not None:
+        body, yours, blank_results, correct_answers, picked = blanks
+    elif choices is not None and isinstance(value, dict) and all(isinstance(v, dict) for v in value.values()):
         picked = [k for k, v in value.items() if v.get("user_responded")]
         right = [k for k, v in value.items() if (v.get("result_score") or 0) > 0]
         yours = [choices.get(k, k) for k in picked]
@@ -504,7 +548,7 @@ def _nq_question(session_item: dict[str, Any], result: dict[str, Any], show: dic
     question = {
         "position": session_item.get("position"),
         "type": slug or None,
-        "question": truncate_html(item.get("item_body"), limit=QUESTION_CHAR_LIMIT),
+        "question": truncate_html(body, limit=QUESTION_CHAR_LIMIT),
         "passage": truncate_html(stimulus.get("body"), limit=QUESTION_CHAR_LIMIT)
         if isinstance(stimulus, dict) and stimulus.get("body")
         else None,
@@ -517,6 +561,8 @@ def _nq_question(session_item: dict[str, Any], result: dict[str, Any], show: dic
         question["points"] = result.get("score")
     if show["correctness"]:
         question["result"] = scored.get("correct")
+        if blank_results is not None:
+            question["blank_results"] = blank_results
     if show["correct_answers"]:
         question["correct_answers"] = correct_answers
     if show["feedback"]:
@@ -557,7 +603,30 @@ def get_new_quiz_results(args: dict[str, Any]) -> dict[str, Any]:
         result["message"] = "No finished attempt to show yet."
         return result
 
-    reader = NewQuizReader(client.launch_new_quiz(course_id=course_id, assignment_id=assignment_id))
+    review_url = submission.get("url") if submission.get("submission_type") == "basic_lti_launch" else None
+    try:
+        launch = client.launch_new_quiz(course_id=course_id, assignment_id=assignment_id, review_url=review_url)
+    except CanvasAPIError as exc:
+        if exc.status_code not in (401, 403):
+            raise
+        # The Canvas API answered just now (the assignment loaded), so this isn't an expired sign-in: Canvas itself
+        # won't open this quiz for you.
+        locked = assignment.get("locked_for_user")
+        result.update(
+            {
+                "score": submission.get("score"),
+                "results_available": False,
+                "reason": "canvas_refused_launch",
+                "message": (
+                    f"Canvas wouldn't open this quiz for you (HTTP {exc.status_code})"
+                    + (f"; it has been locked since {assignment.get('lock_at')}" if locked and assignment.get("lock_at") else "")
+                    + ". Your Canvas sign-in works, so this is Canvas's access rule for the quiz, not an expired "
+                    "session. Only the score Canvas reports is shown."
+                ),
+            }
+        )
+        return result
+    reader = NewQuizReader(launch)
     entry = reader.participant_results(reader.launch.participant_session_id)
     history = [h for h in entry.get("attempt_history") or [] if str(h.get("id") or "").isdigit()]
     attempts = [
@@ -612,7 +681,11 @@ def get_new_quiz_results(args: dict[str, Any]) -> dict[str, Any]:
         }
     )
     if not show["questions"]:
-        result["message"] = "New Quizzes doesn't show you this attempt's questions, so only the score is shown."
+        result["results_available"] = False
+        result["reason"] = "hidden_by_quiz_settings"
+        result["message"] = (
+            "The quiz's result settings hide this attempt's questions from students, so only the score is shown."
+        )
         return result
     items = reader.session_items(chosen, quiz_session_id)
     item_results: list[dict[str, Any]] = []
